@@ -237,17 +237,18 @@ def load(folder, order, ref_dir):
     if not result.get("success"):
         sys.exit(f"Embeddings: {result.get('error')}")
     print(f"Embeddings: {result['embeddings_count']} vectors in {result['embeddings_file']}")
-    others = [f for f in os.listdir("video_embeddings")
-              if f.endswith("_embeddings.pkl") and not f.startswith(order_id)]
-    if not others:
-        print("No other orders in video_embeddings/ to compare with. Run `make run` first.")
+    # A threshold above 1 returns every comparable video and its score.
+    comparison = gen.detect_anomalies(order_id, threshold=1.01)
+    if not comparison.get("success"):
+        sys.exit(f"Anomaly comparison: {comparison['error']}")
+    if not comparison["compared_orders"]:
+        print("No compatible reference orders in video_embeddings/. Run `make run` first.")
         return
-    # A threshold above 1 returns every video with its score; the pipeline's default is 0.8
-    scores = gen.detect_anomalies(order_id, threshold=1.01)["anomalies"]
-    print(f"Compared with the same stage in {len(others)} other order(s) "
-          f"(embedding_generator.py anomalies, threshold 0.8):")
-    for a in scores:
-        flag = "ANOMALY" if a["similarity_score"] < 0.8 else "ok"
+    threshold = embeddings.DEFAULT_ANOMALY_THRESHOLD
+    print(f"Compared with the same stage in {comparison['compared_orders']} other order(s) "
+          f"(embedding_generator.py anomalies, threshold {threshold:g}):")
+    for a in comparison["anomalies"]:
+        flag = "ANOMALY" if a["similarity_score"] < threshold else "ok"
         print(f"  {a['video_path']:28} {a['video_type']:9} similarity {a['similarity_score']:.3f}  {flag}")
 
 

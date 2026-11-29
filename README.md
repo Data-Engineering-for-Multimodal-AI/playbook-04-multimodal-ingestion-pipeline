@@ -91,14 +91,14 @@ make similar VIDEO=salmon-prep-1
 
 ```
     "video_path": "salmon-prep-3.mp4",
-    "similarity": 0.9804775890573619
+    "similarity": 0.7888257075034255
     "video_path": "salmon-prep-4.mp4",
-    "similarity": 0.9770871652902404
+    "similarity": 0.7567508110364504
     "video_path": "salmon-prep-2.mp4",
-    "similarity": 0.8890608745642891
+    "similarity": 0.5808798774665018
 ```
 
-The three closest are the other prep videos. `VIDEO=` takes any name in `ByteEats/data/sample-videos/` without `.mp4`. [Try this 2](#try-this) shows why these scores are all so high.
+The three closest are the other prep videos. `VIDEO=` takes any name in `ByteEats/data/sample-videos/` without `.mp4`. [Try this 2](#try-this) compares the raw and scaled scores.
 
 **5. Clean up.**
 
@@ -153,7 +153,7 @@ salmon-prep-2            salmon-bowl-assembly-5   salmon-prep-3
 Largest raw features (mean over videos): container blue % 31.5, motion max % 31.1, motion mean % 21.1; ...
 ```
 
-Raw, the large percentages decide the similarity, and 9 of the 21 pairs clear the anomaly threshold of 0.8. Standardized, `salmon-prep-2`'s nearest video is another prep video instead of the assembly video. The anomaly check's 0.8 threshold only means something for one scaling; `StandardScaler` is created in `embedding_generator.py` but never used.
+Raw, the large percentages dominate the similarity, and 9 of the 21 pairs clear the old anomaly threshold of 0.8. Standardized, `salmon-prep-2`'s nearest video is another prep video instead of the assembly video. The pipeline now standardizes features using the first order as a fixed reference.
 
 **3. Which bad orders get through the Order API?** Sends one good and seven bad orders to `POST /api/orders` and hands each saved order to the robot trigger, then checks the same requests against a stricter schema defined in the experiment. It runs in a temporary folder.
 
@@ -229,14 +229,16 @@ This extracts the features into `video_features_enhanced/<order_id>/`, runs the 
 my_order: order ORD2001 (Miso Salmon Bowl), 4 videos (assembly, packaging, prep), reference image from my_order/reference_images/. All checks passed.
 Extracted features from 4 videos into video_features_enhanced/ORD2001/ (log: video_features_enhanced/ORD2001/extract.log)
 Quality check: FAILED, overall score 15.66% (pass mark 70%), report qa_results/ORD2001_quality_report.json
-Compared with the same stage in 1 other order(s) (embedding_generator.py anomalies, threshold 0.8):
+Compared with the same stage in 1 other order(s) (embedding_generator.py anomalies, threshold 0):
   bowl-assembly.mp4            assembly  similarity 1.000  ok
   delivery-packaging.mp4       packaging similarity 1.000  ok
-  salmon-prep-1.mp4            prep      similarity 0.907  ok
-  salmon-prep-2.mp4            prep      similarity 0.843  ok
+  salmon-prep-1.mp4            prep      similarity 0.782  ok
+  salmon-prep-2.mp4            prep      similarity -0.247  ANOMALY
 ```
 
-The mislabeled clip scores 0.843 against the real prep videos and passes the anomaly check: with raw features, almost everything is above 0.8 ([Try this 2](#try-this)). `make clean` deletes these outputs too.
+The mislabeled clip scores -0.247 against the four reference prep videos. The genuine `salmon-prep-2.mp4` scores 0.680 against that same reference. The default threshold of 0 falls between these measured values. Adjust `--threshold` on validated data for other workflows, cameras, or embedding models.
+
+Start with a known-good order, such as the sample from `make run`. The first generation writes its mean and scale to `video_embeddings/feature-scaler.json`, and each generated record saves those parameters with the vectors. Comparisons skip records from a different scaler or embedding model. Regenerate older orders to compare them with scaled records. To start over with a different reference, use a fresh output directory or run `make clean` to remove the generated outputs.
 
 ## What you end up with
 
@@ -257,7 +259,7 @@ This playbook runs on one machine with sample data. Before you run something lik
 1. **Validate orders where they enter.** `OrderInput` accepts a quantity of 0 or -2, an empty item list and dishes the kitchen doesn't make; all 8 test orders reached the robot ([Try this 3](#try-this)). Reject them at the API with HTTP 422. *Chapter 4, "What Happens When Validation Fails" (page 120).*
 2. **Replace folder polling with a queue.** The robot trigger polls `orders/` every 2 seconds and the notification service every 5, and an order is "taken" by renaming its file. Two workers can pick the same order, and a failure leaves no retry. *Chapter 2, "Streaming Ingestion" (page 48); Chapter 8, "Streaming and Batch Ingestion" (page 282).*
 3. **Tie thresholds to time, not to a frame count.** The robot actions come from motion thresholds that only hold for 12 sampled frames; at 24 frames, the packaging video loses `complete_packaging` ([Try this 1](#try-this)). *Chapter 4, "Balancing Cost, Latency, and Fidelity" (page 118).*
-4. **Scale features before comparing them.** The embeddings are raw features padded with zeros to 128 values, and 9 of 21 video pairs score above the 0.8 anomaly threshold. An assembly clip filed as a prep clip scored 0.843 and was not flagged ([Use your own data](#use-your-own-data)). *Chapter 5, "Feature-Engineering Core Techniques" (page 143).*
+4. **Scale features before comparing them.** Fit the scale on a known reference and reuse it for each order. With scaled features, the mislabeled assembly clip is flagged ([Use your own data](#use-your-own-data)). *Chapter 5, "Feature-Engineering Core Techniques" (page 143).*
 5. **Don't take the stage from the file name.** `identify_video_type` reads the stage from words in the file name, so a misnamed clip is processed as the wrong stage. Carry the stage and the order ID as metadata from the robot that recorded the clip. *Chapter 4, "Annotation: Where Multimodal Systems Mature or Collapse" (page 123).*
 6. **Keep each order's outputs apart.** The extractor writes frames to `video_features_enhanced/<video name>/`, so a second order with the same video names overwrites the first order's frames, which its quality report still points to. `make load` writes to a folder per order for this reason. *Chapter 4, "Observability: Tracing Signals Through the Pipeline" (page 122).*
 7. **Compare like with like in the quality check.** The reference is a top-down photo and the packaging frame a side view, so the sample order scores 16.13% and fails, and so would every order. Take the reference with the same camera, or check the dish with a model. *Chapter 4, "Validation, Transformation, Observability, and Annotation Across Modalities" (page 119).*
@@ -407,7 +409,7 @@ The same script finds the videos most similar to one video, and flags videos tha
 
 ```bash
 python ByteEats/analysis/embedding_generator.py similar ByteEats/data/sample-videos/salmon-prep-1.mp4 --top 3
-python ByteEats/analysis/embedding_generator.py anomalies ORD1001 --threshold 0.8
+python ByteEats/analysis/embedding_generator.py anomalies ORD1001 --threshold 0
 ```
 
 **8. Run the similarity search demo:**
