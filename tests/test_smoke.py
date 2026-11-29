@@ -5,6 +5,7 @@ Run with `make smoke` (or `uv run pytest -q`). CPU only, no network, about a min
 
 import json
 import os
+import pickle
 import py_compile
 import shutil
 import socket
@@ -165,8 +166,27 @@ def test_embeddings(pipeline):
     work, results = pipeline
     assert json.loads(results["embed"].stdout[results["embed"].stdout.index("{"):])["embeddings_count"] == 7
     assert (work / "video_embeddings" / "ORD1001_embeddings_viz.png").exists()   # t-SNE plot
+    with open(work / "video_embeddings" / "ORD1001_embeddings.pkl", "rb") as fh:
+        sample = pickle.load(fh)
+    scaler = load(work / "video_embeddings" / "feature-scaler.json")
+    assert sample["feature_scaler"] == scaler
+    assert scaler["reference_order"] == "ORD1001"
+    assert not (sample["feature_vectors"][0] == sample["embeddings"][0][:len(scaler["mean"])]).all()
     anomalies = run("ByteEats/analysis/embedding_generator.py", "anomalies", "ORD1001", cwd=work)
     assert anomalies.returncode == 0 and '"is_anomalous": false' in anomalies.stdout
+    features_dir = work / "video_features_enhanced"
+    first = load(features_dir / "ORD1001_combined_features.json")
+    assembly = next(video for video in first["features"] if video["video_type"] == "assembly")
+    candidate = dict(assembly, video_type="prep", video_path="salmon-prep-2.mp4", stage=2)
+    (features_dir / "ORD1002_combined_features.json").write_text(
+        json.dumps({"features": [candidate]})
+    )
+    generated = run("ByteEats/analysis/embedding_generator.py", "generate", "ORD1002", cwd=work)
+    assert generated.returncode == 0, generated.stderr
+    with open(work / "video_embeddings" / "ORD1002_embeddings.pkl", "rb") as fh:
+        assert pickle.load(fh)["feature_scaler"] == scaler
+    flagged = run("ByteEats/analysis/embedding_generator.py", "anomalies", "ORD1002", cwd=work)
+    assert flagged.returncode == 0 and '"is_anomalous": true' in flagged.stdout
     missing = run("ByteEats/analysis/embedding_generator.py", "generate", "NOSUCHORDER", cwd=work)
     assert missing.returncode == 1
 

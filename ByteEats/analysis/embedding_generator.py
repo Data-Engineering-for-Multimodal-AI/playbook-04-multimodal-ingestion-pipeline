@@ -14,6 +14,7 @@ from typing import Dict, Any, List, Tuple, Optional
 from datetime import datetime
 from pathlib import Path
 import pickle
+from tempfile import NamedTemporaryFile
 from sklearn.preprocessing import StandardScaler
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
@@ -39,6 +40,7 @@ logger = logging.getLogger("video-embeddings")
 VIDEO_FEATURES_DIR = "video_features_enhanced"
 EMBEDDINGS_DIR = "video_embeddings"
 MODELS_DIR = "embedding_models"
+DEFAULT_ANOMALY_THRESHOLD = 0.0
 
 # Ensure directories exist
 os.makedirs(EMBEDDINGS_DIR, exist_ok=True)
@@ -56,8 +58,41 @@ class VideoEmbeddingGenerator:
         # Load or initialize the embedding model
         self.model = self.load_embedding_model()
         
-        # Initialize scaler for feature normalization
-        self.scaler = StandardScaler()
+        self.scaler_path = Path(embeddings_dir) / "feature-scaler.json"
+
+    def _reference_scaler(self, vectors: np.ndarray, order_id: str) -> dict:
+        """Reuse the first order's scale across all embeddings in this directory."""
+        if not self.scaler_path.exists():
+            scaler = StandardScaler().fit(vectors)
+            reference = {
+                "reference_order": order_id,
+                "mean": scaler.mean_.tolist(),
+                "scale": scaler.scale_.tolist(),
+            }
+            self.scaler_path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode="w", dir=self.scaler_path.parent, delete=False) as pending:
+                temporary = Path(pending.name)
+                try:
+                    json.dump(reference, pending)
+                    pending.close()
+                    # Keep the same reference when two orders start together.
+                    os.link(temporary, self.scaler_path)
+                except FileExistsError:
+                    pass
+                finally:
+                    temporary.unlink()
+        return json.loads(self.scaler_path.read_text())
+
+    @staticmethod
+    def _same_embedding_space(left: dict, right: dict) -> bool:
+        return (left.get("feature_scaler"), left.get("embedding_model")) == (
+            right.get("feature_scaler"), right.get("embedding_model")
+        )
+
+    @staticmethod
+    def _cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
+        magnitude = np.linalg.norm(left) * np.linalg.norm(right)
+        return float(np.clip(np.dot(left, right) / magnitude, -1.0, 1.0)) if magnitude else 0.0
         
     def load_embedding_model(self) -> Any:
         """Load the embedding model (TensorFlow or fallback)"""
@@ -78,6 +113,8 @@ class VideoEmbeddingGenerator:
         """Extract a feature vector from video data"""
         features = []
         
+        # Keep feature positions stable when a video lacks one of the analyses.
+        avg_colors = [0.0] * 7
         # Extract color features (average of top colors)
         if "color_analyses" in video_data:
             color_features = []
@@ -98,29 +135,18 @@ class VideoEmbeddingGenerator:
             # Average color features across frames
             if color_features:
                 avg_colors = np.mean(color_features, axis=0).tolist()
-                features.extend(avg_colors)
+        features.extend(avg_colors)
         
         # Extract edge features
-        if "edge_analyses" in video_data:
-            edge_densities = [e.get("edge_density", 0) for e in video_data["edge_analyses"]]
-            if edge_densities:
-                features.append(np.mean(edge_densities))
-                features.append(np.max(edge_densities))
-                features.append(np.min(edge_densities))
+        edge_densities = [e.get("edge_density", 0) for e in video_data.get("edge_analyses", [])]
+        features.extend([np.mean(edge_densities), max(edge_densities), min(edge_densities)]
+                        if edge_densities else [0.0] * 3)
         
         # Extract motion features
-        if "motion_analysis" in video_data:
-            motion_data = video_data["motion_analysis"]
-            avg_motion = motion_data.get("average_motion", 0)
-            features.append(avg_motion)
-            
-            # Extract motion scores if available
-            motion_scores = motion_data.get("motion_scores", [])
-            if motion_scores:
-                scores = [m.get("motion_score", 0) for m in motion_scores]
-                features.append(np.mean(scores))
-                features.append(np.max(scores))
-                features.append(np.std(scores))
+        motion_data = video_data.get("motion_analysis", {})
+        features.append(motion_data.get("average_motion", 0))
+        scores = [item.get("motion_score", 0) for item in motion_data.get("motion_scores", [])]
+        features.extend([np.mean(scores), max(scores), np.std(scores)] if scores else [0.0] * 3)
         
         # Add video type and stage as one-hot encoded features
         video_type = video_data.get("video_type", "")
@@ -188,7 +214,6 @@ class VideoEmbeddingGenerator:
                 return {"success": False, "error": "empty_features"}
             
             # Process each video
-            embeddings = []
             feature_vectors = []
             video_paths = []
             
@@ -197,15 +222,15 @@ class VideoEmbeddingGenerator:
                 if not video_path:
                     continue
                 
-                # Extract feature vector
-                feature_vector = self.extract_features_vector(video_data)
-                
-                # Generate embedding
-                embedding = self.generate_embedding(feature_vector)
-                
-                embeddings.append(embedding)
-                feature_vectors.append(feature_vector)
+                feature_vectors.append(self.extract_features_vector(video_data))
                 video_paths.append(os.path.basename(video_path))
+
+            if not feature_vectors:
+                return {"success": False, "error": "empty_features"}
+            vectors = np.asarray(feature_vectors)
+            reference = self._reference_scaler(vectors, order_id)
+            scaled = (vectors - np.asarray(reference["mean"])) / np.asarray(reference["scale"])
+            embeddings = [self.generate_embedding(vector) for vector in scaled]
             
             # Save embeddings
             embeddings_file = os.path.join(self.embeddings_dir, f"{order_id}_embeddings.pkl")
@@ -215,6 +240,8 @@ class VideoEmbeddingGenerator:
                     "menu_item": combined_data.get("menu_item", ""),
                     "embeddings": embeddings,
                     "feature_vectors": feature_vectors,
+                    "feature_scaler": reference,
+                    "embedding_model": "universal-sentence-encoder/4" if self.model is not None else "padded-features",
                     "video_paths": video_paths,
                     "timestamp": datetime.now().isoformat()
                 }, f)
@@ -277,6 +304,7 @@ class VideoEmbeddingGenerator:
         query_order_id = None
         query_video_name = os.path.basename(query_video_path)
         query_embedding = None
+        query_data = {}
         
         # Search through all embedding files to find the query video
         for file in os.listdir(self.embeddings_dir):
@@ -291,6 +319,7 @@ class VideoEmbeddingGenerator:
                     query_order_id = embedding_data.get("order_id")
                     query_idx = video_paths.index(query_video_name)
                     query_embedding = embedding_data.get("embeddings")[query_idx]
+                    query_data = embedding_data
                     break
         
         if query_embedding is None:
@@ -305,6 +334,9 @@ class VideoEmbeddingGenerator:
                 embedding_path = os.path.join(self.embeddings_dir, file)
                 with open(embedding_path, 'rb') as f:
                     embedding_data = pickle.load(f)
+                if not self._same_embedding_space(query_data, embedding_data):
+                    logger.warning("Skipping incompatible embeddings in %s; regenerate this order", file)
+                    continue
                 
                 order_id = embedding_data.get("order_id")
                 menu_item = embedding_data.get("menu_item", "")
@@ -312,14 +344,13 @@ class VideoEmbeddingGenerator:
                 embeddings = embedding_data.get("embeddings", [])
                 
                 # Calculate similarity for each video
-                for i, (video_path, embedding) in enumerate(zip(video_paths, embeddings)):
+                for video_path, embedding in zip(video_paths, embeddings):
                     # Skip same video
                     if video_path == query_video_name and order_id == query_order_id:
                         continue
                     
                     # Calculate cosine similarity
-                    similarity = np.dot(query_embedding, embedding) / (
-                        np.linalg.norm(query_embedding) * np.linalg.norm(embedding))
+                    similarity = self._cosine_similarity(query_embedding, embedding)
                     
                     all_results.append({
                         "order_id": order_id,
@@ -334,7 +365,7 @@ class VideoEmbeddingGenerator:
         # Return top-k results
         return all_results[:top_k]
     
-    def detect_anomalies(self, order_id: str, threshold: float = 0.8) -> Dict[str, Any]:
+    def detect_anomalies(self, order_id: str, threshold: float = DEFAULT_ANOMALY_THRESHOLD) -> Dict[str, Any]:
         """Detect anomalies in video embeddings compared to previous orders"""
         # Load embeddings for current order
         current_embeddings_file = os.path.join(self.embeddings_dir, f"{order_id}_embeddings.pkl")
@@ -354,12 +385,17 @@ class VideoEmbeddingGenerator:
         
         # Collect embeddings from other orders for comparison
         other_embeddings = {}
+        compared_orders = 0
         
         for file in os.listdir(self.embeddings_dir):
-            if file.endswith("_embeddings.pkl") and not file.startswith(order_id):
+            if file.endswith("_embeddings.pkl") and file != os.path.basename(current_embeddings_file):
                 embedding_path = os.path.join(self.embeddings_dir, file)
                 with open(embedding_path, 'rb') as f:
                     embedding_data = pickle.load(f)
+                if not self._same_embedding_space(current_data, embedding_data):
+                    logger.warning("Skipping incompatible embeddings in %s; regenerate this order", file)
+                    continue
+                compared_orders += 1
                 
                 video_paths = embedding_data.get("video_paths", [])
                 embeddings = embedding_data.get("embeddings", [])
@@ -373,7 +409,7 @@ class VideoEmbeddingGenerator:
         # Check each video in current order for anomalies
         anomalies = []
         
-        for i, (video_path, embedding) in enumerate(zip(current_videos, current_embeddings)):
+        for video_path, embedding in zip(current_videos, current_embeddings):
             video_type = self.get_video_type_from_path(video_path)
             
             # Skip if we don't have comparison data for this video type
@@ -381,11 +417,8 @@ class VideoEmbeddingGenerator:
                 continue
             
             # Calculate average similarity to other videos of same type
-            similarities = []
-            for other_emb in other_embeddings[video_type]:
-                sim = np.dot(embedding, other_emb) / (
-                    np.linalg.norm(embedding) * np.linalg.norm(other_emb))
-                similarities.append(sim)
+            similarities = [self._cosine_similarity(embedding, other)
+                            for other in other_embeddings[video_type]]
             
             avg_similarity = np.mean(similarities)
             
@@ -401,6 +434,7 @@ class VideoEmbeddingGenerator:
         return {
             "success": True,
             "order_id": order_id,
+            "compared_orders": compared_orders,
             "anomaly_count": len(anomalies),
             "anomalies": anomalies,
             "is_anomalous": len(anomalies) > 0
@@ -430,7 +464,7 @@ def find_similar_videos(query_video: str, top_k: int = 3) -> List[Dict[str, Any]
     generator = VideoEmbeddingGenerator(VIDEO_FEATURES_DIR, EMBEDDINGS_DIR, MODELS_DIR)
     return generator.find_similar_videos(query_video, top_k)
 
-def detect_anomalies(order_id: str, threshold: float = 0.8) -> Dict[str, Any]:
+def detect_anomalies(order_id: str, threshold: float = DEFAULT_ANOMALY_THRESHOLD) -> Dict[str, Any]:
     """Detect anomalies in video embeddings"""
     generator = VideoEmbeddingGenerator(VIDEO_FEATURES_DIR, EMBEDDINGS_DIR, MODELS_DIR)
     return generator.detect_anomalies(order_id, threshold)
@@ -454,7 +488,8 @@ if __name__ == "__main__":
     # Detect anomalies command
     anomaly_parser = subparsers.add_parser("anomalies", help="Detect anomalies in videos")
     anomaly_parser.add_argument("order_id", help="Order ID to check")
-    anomaly_parser.add_argument("--threshold", type=float, default=0.8, help="Similarity threshold")
+    anomaly_parser.add_argument("--threshold", type=float, default=DEFAULT_ANOMALY_THRESHOLD,
+                                help="Similarity threshold")
     
     args = parser.parse_args()
     
@@ -470,4 +505,4 @@ if __name__ == "__main__":
         print(json.dumps(result, indent=2))
         sys.exit(0 if result.get("success") else 1)
     else:
-        parser.print_help() 
+        parser.print_help()
