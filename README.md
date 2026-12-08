@@ -697,5 +697,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ---
 
-[The book](https://oreil.ly/data-engineering-multimodal) · [All playbooks](https://github.com/Data-Engineering-for-Multimodal-AI#playbooks) · Previous: [Playbook 03](https://github.com/Data-Engineering-for-Multimodal-AI/playbook-03-multimodal-context-platform) · Next: [Playbook 04 bonus](https://github.com/Data-Engineering-for-Multimodal-AI/playbook-04-bonus-multimodal-vector-similarity)
+Part of [The Playbooks](https://github.com/Data-Engineering-for-Multimodal-AI/playbooks), the companion code for the book. If this playbook helped you, star that repo so other readers can find it.
+
+[The book](https://oreil.ly/data-engineering-multimodal) · [All playbooks](https://github.com/Data-Engineering-for-Multimodal-AI/playbooks#playbooks) · Previous: [Playbook 03](https://github.com/Data-Engineering-for-Multimodal-AI/playbook-03-multimodal-context-platform) · Next: [Playbook 04 bonus](https://github.com/Data-Engineering-for-Multimodal-AI/playbook-04-bonus-multimodal-vector-similarity)
 <!-- Substack post for this playbook: add link here -->
